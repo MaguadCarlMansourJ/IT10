@@ -1,0 +1,222 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <SPI.h>
+#include <MFRC522.h>
+#include <ESP32Servo.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+// 1. Wi-Fi & PHP Backend Server Settings
+const char* ssid = "ZTE_2.4G_THNx9T";
+const char* password = "yuXfy7YR";
+const char* serverUrl = "http://192.168.1.174/it10/scan.php";
+
+// 2. Verified Hardware Pin Definitions
+#define SS_PIN        5
+#define RST_PIN       22
+#define SERVO1_PIN    26
+#define SERVO2_PIN    27
+#define I2C_SDA       21
+#define I2C_SCL       17
+#define GREEN_LED_PIN 32
+#define RED_LED_PIN   33
+
+// 3. Registered RFID Tag UIDs
+String tagA_UID = "BC A5 22 07"; // Compartment A
+String tagB_UID = "BA 30 85 04"; // Compartment B
+
+MFRC522 rfid(SS_PIN, RST_PIN);
+Servo servo1;
+Servo servo2;
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+bool box1Open = false;
+bool box2Open = false;
+
+void refreshRFID() {
+  rfid.PCD_Init();
+  delay(50);
+  rfid.PCD_SetAntennaGain(rfid.RxGain_max);
+}
+
+void showIdleScreen() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("LOST&FOUND TAPID");
+  lcd.setCursor(0, 1);
+  lcd.print(box1Open ? "A:OPEN  " : "A:LOCK  ");
+  lcd.print(box2Open ? "B:OPEN" : "B:LOCK");
+}
+
+void syncBootState() {
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient http;
+    http.begin(serverUrl);
+    http.addHeader("Content-Type", "application/json");
+    http.setTimeout(3000);
+    int httpCode = http.POST("{\"action\":\"sync_boot\"}");
+    if (httpCode == 200) {
+      Serial.println("Boot State Synced: Both boxes LOCKED in dashboard.");
+    }
+    http.end();
+  }
+}
+
+void notifyBackend(String uid, bool isOpen, String defaultLine1, String defaultLine2) {
+  String line1 = defaultLine1;
+  String line2 = defaultLine2;
+
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient http;
+    http.begin(serverUrl);
+    http.addHeader("Content-Type", "application/json");
+    http.setTimeout(3000);
+
+    String payload = "{\"uid\":\"" + uid + "\",\"is_open\":" + String(isOpen ? "true" : "false") + "}";
+    int httpCode = http.POST(payload);
+
+    if (httpCode == 200) {
+      String resp = http.getString();
+      Serial.println("Server Response: " + resp);
+
+      int l1Start = resp.indexOf("\"lcd1\":\"") + 8;
+      int l1End = resp.indexOf("\"", l1Start);
+      int l2Start = resp.indexOf("\"lcd2\":\"") + 8;
+      int l2End = resp.indexOf("\"", l2Start);
+
+      if (l1Start > 7 && l1End > l1Start) line1 = resp.substring(l1Start, l1End);
+      if (l2Start > 7 && l2End > l2Start) line2 = resp.substring(l2Start, l2End);
+    } else {
+      Serial.print("HTTP Error Code: ");
+      Serial.println(httpCode);
+    }
+    http.end();
+  }
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print(line1);
+  lcd.setCursor(0, 1);
+  lcd.print(line2);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  // Initialize Green & Red LEDs
+  pinMode(GREEN_LED_PIN, OUTPUT);
+  pinMode(RED_LED_PIN, OUTPUT);
+  digitalWrite(GREEN_LED_PIN, LOW);
+  digitalWrite(RED_LED_PIN, LOW);
+
+  // Initialize 16x2 I2C LCD
+  Wire.begin(I2C_SDA, I2C_SCL);
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("Connecting WiFi");
+
+  WiFi.begin(ssid, password);
+  int tries = 0;
+  while (WiFi.status() != WL_CONNECTED && tries < 20) {
+    delay(500);
+    Serial.print(".");
+    tries++;
+  }
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  if (WiFi.status() == WL_CONNECTED) {
+    lcd.print("WiFi Connected!");
+    Serial.println("\nWiFi Connected! ESP32 IP: " + WiFi.localIP().toString());
+  } else {
+    lcd.print("Offline Mode");
+    Serial.println("\nWiFi offline - running local lock mode.");
+  }
+  delay(1000);
+
+  // Allocate PWM timers for both SG90 servos
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+  servo1.setPeriodHertz(50);
+  servo2.setPeriodHertz(50);
+  servo1.attach(SERVO1_PIN, 500, 2400);
+  servo2.attach(SERVO2_PIN, 500, 2400);
+
+  servo1.write(0);
+  servo2.write(0);
+  delay(500);
+
+  // Hard reset pulse for HW-126 (0xB2) RFID module
+  pinMode(RST_PIN, OUTPUT);
+  digitalWrite(RST_PIN, LOW);
+  delay(100);
+  digitalWrite(RST_PIN, HIGH);
+  delay(100);
+
+  SPI.begin(18, 19, 23, 5);
+  refreshRFID();
+
+  // Quick LED self-test on startup
+  digitalWrite(GREEN_LED_PIN, HIGH);
+  digitalWrite(RED_LED_PIN, HIGH);
+  delay(300);
+  digitalWrite(GREEN_LED_PIN, LOW);
+  digitalWrite(RED_LED_PIN, LOW);
+
+  Serial.println("--- SMART LOST & FOUND LOCKER SYSTEM ONLINE ---");
+  showIdleScreen();
+}
+
+void loop() {
+  if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) {
+    return;
+  }
+
+  String scannedUID = "";
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (rfid.uid.uidByte[i] < 0x10) scannedUID += " 0";
+    else scannedUID += " ";
+    scannedUID += String(rfid.uid.uidByte[i], HEX);
+  }
+  scannedUID.toUpperCase();
+  scannedUID.trim();
+
+  Serial.println("Scanned UID: " + scannedUID);
+
+  if (scannedUID == tagA_UID) {
+    digitalWrite(GREEN_LED_PIN, HIGH); // Green LED ON
+    box1Open = !box1Open;
+    servo1.write(box1Open ? 90 : 0);
+    delay(400);
+    refreshRFID();
+    notifyBackend(scannedUID, box1Open, "TAG A ACCEPTED", box1Open ? "BOX A: UNLOCKED" : "BOX A: LOCKED");
+    delay(1500);
+    digitalWrite(GREEN_LED_PIN, LOW);  // Green LED OFF
+  } 
+  else if (scannedUID == tagB_UID) {
+    digitalWrite(GREEN_LED_PIN, HIGH); // Green LED ON
+    box2Open = !box2Open;
+    servo2.write(box2Open ? 90 : 0);
+    delay(400);
+    refreshRFID();
+    notifyBackend(scannedUID, box2Open, "TAG B ACCEPTED", box2Open ? "BOX B: UNLOCKED" : "BOX B: LOCKED");
+    delay(1500);
+    digitalWrite(GREEN_LED_PIN, LOW);  // Green LED OFF
+  } 
+  else {
+    notifyBackend(scannedUID, false, "ACCESS DENIED!", "Unknown Tag");
+    // Flash Red LED 3 times for denied access
+    for (int i = 0; i < 3; i++) {
+      digitalWrite(RED_LED_PIN, HIGH);
+      delay(250);
+      digitalWrite(RED_LED_PIN, LOW);
+      delay(250);
+    }
+  }
+
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+  showIdleScreen();
+}
